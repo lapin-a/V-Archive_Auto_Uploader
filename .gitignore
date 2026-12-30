@@ -1,0 +1,7 @@
+__pycache__/
+.pytest_cache/
+addon/config.toml
+addon/songs.json
+addon/records.jsonl
+addon/addon.log*
+account.txt
