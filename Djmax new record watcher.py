@@ -22,6 +22,7 @@ DJMAX Respect V - 뱃지 감지 → Webhook 트리거 스크립트
   - Linux: sudo apt install tesseract-ocr tesseract-ocr-kor
 """
 
+import os
 import time
 import logging
 from datetime import datetime, timezone
@@ -51,11 +52,20 @@ CHECK_INTERVAL_SEC = 1.5
 # Webhook 요청 타임아웃 (초)
 WEBHOOK_TIMEOUT_SEC = 5
 
-# 감지 시 신호를 전송할 Webhook URL들 (Make / n8n 등, 필요한 만큼 추가/삭제 가능)
+# 감지 시 신호를 전송할 Webhook URL들 (Make / n8n 등)
+# URL을 아는 사람은 누구나 워크플로우를 실행할 수 있으므로 코드에 직접 적지 않고
+# 환경변수 DJMAX_WEBHOOK_URLS 에서 쉼표로 구분해 읽어옵니다.
+# 예) Windows PowerShell: $env:DJMAX_WEBHOOK_URLS = "https://hook.eu1.make.com/xxx,https://n8n.example.com/webhook/yyy"
+#     macOS/Linux:        export DJMAX_WEBHOOK_URLS="https://hook.eu1.make.com/xxx,https://n8n.example.com/webhook/yyy"
 WEBHOOK_URLS = [
-    "[https://hook.eu1.make.com/2l8evmul79dsa8bkt1hrwb3aty65vl7r]",
-    "[n8n Webhook URL을 입력하세요]",
+    url.strip()
+    for url in os.environ.get("DJMAX_WEBHOOK_URLS", "").split(",")
+    if url.strip()
 ]
+
+# 뱃지/OCR 좌표와 템플릿 이미지를 측정한 기준 창 너비 (850x478 캡처 기준)
+# 실제 창 너비가 다르면 템플릿 이미지를 이 비율만큼 확대/축소해서 매칭합니다.
+REFERENCE_WINDOW_WIDTH = 850
 
 # ----------------------------------------------------------
 # OCR로 읽어올 정보 (곡 제목 / 버튼수 / 패턴)
@@ -219,7 +229,13 @@ def get_window_capture_region(
     width = int(round(half_width * 2))
     height = int(round(half_height * 2))
 
-    return {"left": left, "top": top, "width": width, "height": height}
+    return {
+        "left": left,
+        "top": top,
+        "width": width,
+        "height": height,
+        "window_width": win_w,
+    }
 
 
 def capture_region(sct: mss.mss, region: dict) -> np.ndarray:
@@ -271,7 +287,9 @@ def ocr_region_text(sct: mss.mss, region: dict, lang: str = OCR_LANG, psm: int =
     config = f"--psm {psm}"
     try:
         text = pytesseract.image_to_string(binary, lang=lang, config=config)
-    except pytesseract.TesseractError as e:
+    except Exception as e:
+        # TesseractNotFoundError(엔진 미설치)는 TesseractError의 하위 클래스가 아니므로
+        # 넓게 잡아서, OCR이 실패해도 webhook 전송은 계속 진행되게 합니다.
         logger.warning("OCR 실패: %s", e)
         return ""
 
@@ -365,10 +383,11 @@ def send_webhook(event_name: str, extra_fields: dict | None = None) -> None:
     if extra_fields:
         payload.update(extra_fields)
 
+    if not WEBHOOK_URLS:
+        logger.warning("Webhook URL이 설정되지 않았습니다. 환경변수 DJMAX_WEBHOOK_URLS를 확인하세요.")
+        return
+
     for url in WEBHOOK_URLS:
-        if not url or url.startswith("["):
-            logger.warning("Webhook URL이 설정되지 않았습니다: %s", url)
-            continue
         try:
             resp = requests.post(url, json=payload, timeout=WEBHOOK_TIMEOUT_SEC)
             resp.raise_for_status()
@@ -383,8 +402,13 @@ class BadgeWatcher:
     def __init__(self, name: str, config: dict):
         self.name = name
         self.config = config
-        self.template_gray = load_template(config["template_path"])
+        self.base_template_gray = load_template(config["template_path"])
+        self.template_gray = self.base_template_gray
+        self.template_window_width: int | None = None
         self.last_detected_at = 0.0
+        # 뱃지가 화면에서 한 번 사라져야(유사도가 임계값 아래로 내려가야) 다시 감지합니다.
+        # 결과 화면에 오래 머물러도 같은 기록이 쿨다운마다 반복 전송되지 않게 하기 위함입니다.
+        self.armed = True
         self.last_window_refresh_at = 0.0
         self.current_region: dict | None = None
 
@@ -414,10 +438,22 @@ class BadgeWatcher:
             logger.warning("[%s] %s", self.name, e)
             return False
 
+    def update_template_scale(self, window_width: int) -> None:
+        """창 너비에 맞춰 템플릿 이미지를 기준 해상도 대비 비율만큼 확대/축소합니다."""
+        if window_width == self.template_window_width:
+            return
+        scale = window_width / REFERENCE_WINDOW_WIDTH
+        h, w = self.base_template_gray.shape[:2]
+        new_size = (max(1, int(round(w * scale))), max(1, int(round(h * scale))))
+        interpolation = cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
+        self.template_gray = cv2.resize(self.base_template_gray, new_size, interpolation=interpolation)
+        self.template_window_width = window_width
+
     def get_current_score(self, sct: mss.mss) -> float:
         """현재 프레임에서 이 뱃지의 매칭 점수를 반환합니다. (쿨다운과 무관하게 순수 측정)"""
         if self.current_region is None:
             return 0.0
+        self.update_template_scale(self.current_region["window_width"])
         frame_gray = capture_region(sct, self.current_region)
         return match_score(frame_gray, self.template_gray)
 
@@ -426,10 +462,19 @@ class BadgeWatcher:
 
     def mark_detected(self, now: float) -> None:
         self.last_detected_at = now
+        self.armed = False
 
 
 def main() -> None:
     logger.info("DJMAX 뱃지 감시 시작 (Ctrl+C로 종료) — 대상 창: '%s'", GAME_WINDOW_TITLE)
+
+    if not WEBHOOK_URLS:
+        logger.warning("환경변수 DJMAX_WEBHOOK_URLS가 비어 있어 감지해도 webhook을 보내지 않습니다.")
+
+    try:
+        pytesseract.get_tesseract_version()
+    except Exception as e:
+        logger.warning("Tesseract를 찾을 수 없어 OCR 정보 없이 webhook을 전송합니다: %s", e)
 
     watchers: dict[str, BadgeWatcher] = {}
     for name, config in BADGES.items():
@@ -463,7 +508,10 @@ def main() -> None:
                     score = current_scores[name]
                     threshold = watcher.config["threshold"]
 
-                    if score < threshold or watcher.in_cooldown(now):
+                    if score < threshold:
+                        watcher.armed = True
+                        continue
+                    if not watcher.armed or watcher.in_cooldown(now):
                         continue
 
                     logger.info("[%s] 감지! (유사도=%.3f)", name, score)
