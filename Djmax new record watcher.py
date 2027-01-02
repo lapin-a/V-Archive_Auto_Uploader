@@ -22,6 +22,7 @@ DJMAX Respect V - 뱃지 감지 → Webhook 트리거 스크립트
   - Linux: sudo apt install tesseract-ocr tesseract-ocr-kor
 """
 
+import os
 import time
 import logging
 from datetime import datetime, timezone
@@ -51,10 +52,15 @@ CHECK_INTERVAL_SEC = 1.5
 # Webhook 요청 타임아웃 (초)
 WEBHOOK_TIMEOUT_SEC = 5
 
-# 감지 시 신호를 전송할 Webhook URL들 (Make / n8n 등, 필요한 만큼 추가/삭제 가능)
+# 감지 시 신호를 전송할 Webhook URL들 (Make / n8n 등)
+# URL을 아는 사람은 누구나 워크플로우를 실행할 수 있으므로 코드에 직접 적지 않고
+# 환경변수 DJMAX_WEBHOOK_URLS 에서 쉼표로 구분해 읽어옵니다.
+# 예) Windows PowerShell: $env:DJMAX_WEBHOOK_URLS = "https://hook.eu1.make.com/xxx,https://n8n.example.com/webhook/yyy"
+#     macOS/Linux:        export DJMAX_WEBHOOK_URLS="https://hook.eu1.make.com/xxx,https://n8n.example.com/webhook/yyy"
 WEBHOOK_URLS = [
-    "[https://hook.eu1.make.com/2l8evmul79dsa8bkt1hrwb3aty65vl7r]",
-    "[n8n Webhook URL을 입력하세요]",
+    url.strip()
+    for url in os.environ.get("DJMAX_WEBHOOK_URLS", "").split(",")
+    if url.strip()
 ]
 
 # ----------------------------------------------------------
@@ -365,10 +371,11 @@ def send_webhook(event_name: str, extra_fields: dict | None = None) -> None:
     if extra_fields:
         payload.update(extra_fields)
 
+    if not WEBHOOK_URLS:
+        logger.warning("Webhook URL이 설정되지 않았습니다. 환경변수 DJMAX_WEBHOOK_URLS를 확인하세요.")
+        return
+
     for url in WEBHOOK_URLS:
-        if not url or url.startswith("["):
-            logger.warning("Webhook URL이 설정되지 않았습니다: %s", url)
-            continue
         try:
             resp = requests.post(url, json=payload, timeout=WEBHOOK_TIMEOUT_SEC)
             resp.raise_for_status()
